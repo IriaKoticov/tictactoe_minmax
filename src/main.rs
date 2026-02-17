@@ -9,8 +9,12 @@ enum Error {
     NoUi,
     NoMove,
     RuleErr,
+    BitNoRecognized,
+    Format,
+    OutOfRange,
+    ThereIsNoOptimalMove,
+    ItIsNotPossibleToConvert,
 }
-//обособить, сделать часть методов закрытыми
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum DrawGameSymbols {
     Empty,
@@ -35,7 +39,7 @@ impl DrawGameSymbols {
             _default => '~',
         }
     }
-    fn from_board(board: &Vec<Vec<PlayerSymbols>>) -> Vec<Vec<DrawGameSymbols>> {
+    fn from_board(board: &[Vec<PlayerSymbols>]) -> Vec<Vec<DrawGameSymbols>> {
         board
             .iter()
             .map(|row| row.iter().copied().map(Self::from).collect())
@@ -67,7 +71,41 @@ impl From<PlayerSymbols> for DrawGameSymbols {
         }
     }
 }
-//Доделать и нормально прописать инкапсуляцию
+struct UI {
+    input: InputInterface,
+    painter: Painter,
+}
+impl UI {
+    fn new(board: &PlayingBoard) -> Self {
+        let painter = Painter::new(board);
+        Self {
+            input: InputInterface {},
+            painter: painter,
+        }
+    }
+    fn draw_ui(&self) -> Result<(usize, usize), Error> {
+        self.painter.draw_ui(&self.input)
+    }
+}
+
+struct InputInterface {}
+impl InputInterface {
+    fn get_input_in_stdin(&self) -> Result<(usize, usize), Error> {
+        let mut buffer = String::new();
+        std::io::stdin().read_line(&mut buffer).map_err(Error::Io)?;
+
+        let (left, right) = buffer.trim().split_once(':').ok_or(Error::Format)?;
+
+        let col = left.parse::<usize>().map_err(Error::Parse)?;
+        let row = right.parse::<usize>().map_err(Error::Parse)?;
+
+        if col == 0 || row == 0 {
+            return Err(Error::OutOfRange);
+        }
+
+        Ok((row - 1, col - 1))
+    }
+}
 struct Painter {
     template_map: Vec<Vec<DrawGameSymbols>>,
     _dimension: usize,
@@ -98,17 +136,17 @@ impl Painter {
             _dimension: dimension,
         }
     }
-    fn draw_board(&self, board: &Vec<Vec<DrawGameSymbols>>) {
+    fn draw_board(&self, board: &[Vec<DrawGameSymbols>]) {
         println!();
         for (i, row) in self.template_map.iter().enumerate() {
             let row: Vec<DrawGameSymbols> = {
                 row.iter()
                     .enumerate()
-                    .filter_map(|(j, &x)| {
+                    .map(|(j, &x)| {
                         if x == DrawGameSymbols::Changeable {
-                            Some(DrawGameSymbols::from(board[i / 2 - 1][j / 2 - 1]))
+                            DrawGameSymbols::from(board[i / 2 - 1][j / 2 - 1])
                         } else {
-                            Some(x)
+                            x
                         }
                     })
                     .collect()
@@ -123,24 +161,13 @@ impl Painter {
             println!("{line}");
         }
     }
-    fn get_input_in_stdin(&self) -> Result<(usize, usize), Error> {
-        let mut buffer: String = String::new();
-        std::io::stdin().read_line(&mut buffer).map_err(Error::Io)?;
-        let tmp: Vec<&str> = buffer.trim().split_terminator(':').collect();
-        let numtmp: Vec<usize> = tmp
-            .iter()
-            .map(|x| x.parse::<usize>().map_err(Error::Parse))
-            .collect::<Result<_, _>>()?;
-
-        Ok((numtmp[1] - 1, numtmp[0] - 1))
-    }
-    fn draw_ui(&self) -> Result<(usize, usize), Error> {
+    fn draw_ui(&self, input: &InputInterface) -> Result<(usize, usize), Error> {
         println!("\n------------------------");
         print!("Введи свой ход в виде y:x -- ");
         std::io::stdout().flush().map_err(Error::Io)?;
-        let data = self.get_input_in_stdin();
+        let data = input.get_input_in_stdin();
         println!("------------------------\n");
-        return data;
+        data
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -155,12 +182,13 @@ enum PlayerSymbols {
     O = 0,
     X = 1,
 }
-impl From<PlayerSymbols> for Who {
-    fn from(value: PlayerSymbols) -> Self {
+impl TryFrom<PlayerSymbols> for Who {
+    type Error = Error;
+    fn try_from(value: PlayerSymbols) -> Result<Self, Error> {
         match value {
-            PlayerSymbols::O => Self::Player,
-            PlayerSymbols::X => Self::Computer,
-            PlayerSymbols::E => panic!(),
+            PlayerSymbols::O => Ok(Self::Player),
+            PlayerSymbols::X => Ok(Self::Computer),
+            PlayerSymbols::E => Err(Error::ItIsNotPossibleToConvert),
         }
     }
 }
@@ -189,16 +217,12 @@ impl PlayingBoard {
         let board: Vec<Vec<PlayerSymbols>> =
             repeat_n(vec![PlayerSymbols::E; setupnum], setupnum).collect();
         PlayingBoard {
-            board: board.clone(),
+            board: board,
             size: setupnum,
         }
     }
     fn check_the_range(&self, x: usize, y: usize) -> bool {
-        if x < self.size && y < self.size {
-            true
-        } else {
-            false
-        }
+        x < self.size && y < self.size
     }
 
     fn turn(&mut self, caller: Who, x: usize, y: usize) -> Result<(), Error> {
@@ -221,39 +245,44 @@ impl PlayingBoard {
         }
         Ok(())
     }
-    fn check_win(&self) -> Option<GameStatus> {
+    fn check_win(&self) -> Result<Option<GameStatus>, Error> {
+        // Проверка строк
         for row in &self.board {
-            if row
-                .iter()
-                .all(|&symbol| symbol == row[0] && symbol != PlayerSymbols::E)
-            {
-                return Some(GameStatus::Win(Who::from(row[0])));
+            let first = row[0];
+            if first != PlayerSymbols::E && row.iter().all(|&symbol| symbol == first) {
+                return Ok(Some(GameStatus::Win(Who::try_from(first)?)));
             }
         }
+
+        // Проверка колонок
         for col in 0..self.size {
             let first = self.board[0][col];
             if first != PlayerSymbols::E && (0..self.size).all(|row| self.board[row][col] == first)
             {
-                return Some(GameStatus::Win(Who::from(first)));
+                return Ok(Some(GameStatus::Win(Who::try_from(first)?)));
             }
         }
 
+        // Главная диагональ
         let first = self.board[0][0];
         if first != PlayerSymbols::E && (0..self.size).all(|i| self.board[i][i] == first) {
-            return Some(GameStatus::Win(Who::from(first)));
+            return Ok(Some(GameStatus::Win(Who::try_from(first)?)));
         }
+
+        // Побочная диагональ
         let first = self.board[0][self.size - 1];
         if first != PlayerSymbols::E
             && (0..self.size).all(|i| self.board[i][self.size - 1 - i] == first)
         {
-            return Some(GameStatus::Win(Who::from(first)));
+            return Ok(Some(GameStatus::Win(Who::try_from(first)?)));
         }
 
+        // Ничья
         if !self.has_empty_cells() {
-            return Some(GameStatus::Draw);
+            return Ok(Some(GameStatus::Draw));
         }
 
-        None
+        Ok(None)
     }
     fn has_empty_cells(&self) -> bool {
         self.board
@@ -275,12 +304,12 @@ trait Player {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error>;
 }
 struct User<'a> {
-    userUi: Option<&'a Painter>,
+    UserUI: Option<&'a UI>,
 }
 impl<'a> Player for User<'a> {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error> {
         loop {
-            let (x, y) = match self.userUi.as_ref() {
+            let (x, y) = match self.UserUI.as_ref() {
                 Some(ui) => match ui.draw_ui() {
                     Ok(coords) => coords,
                     Err(err) => {
@@ -303,27 +332,27 @@ impl<'a> Player for User<'a> {
     }
 }
 impl<'a> User<'a> {
-    fn new(ui: Option<&'a Painter>) -> Self {
-        Self { userUi: ui }
+    fn new(ui: Option<&'a UI>) -> Self {
+        Self { UserUI: ui }
     }
 }
 
 #[derive(Debug, Clone)]
+struct BitBoard {
+    bits: u64,
+    size: u8,
+}
+
+#[derive(Debug, Clone)]
 struct Node {
-    board: (u64, u8), //as u32
-    player: bool,     //as bool
-    scope: i8,        //-10 -min, 0 - draw, 10 - max
+    board: BitBoard, //as u32
+    player: Who,     //as bool
+    score: i8,       //-10 -min, 0 - draw, 10 - max
     parent: usize,
     children: Vec<Node>,
 }
-
 impl Node {
     fn new_elementary(player: Who, board: PlayingBoard) -> Self {
-        let player = match player {
-            Who::Computer => false,
-            Who::Player => true,
-        };
-
         let mut tmp_board: u64 = 0;
 
         for i in 0..board.board.len() {
@@ -334,57 +363,59 @@ impl Node {
         }
 
         Self {
-            board: (tmp_board, board.size as u8),
+            board: BitBoard {
+                bits: tmp_board,
+                size: board.size as u8,
+            },
             player: player,
-            scope: 0,
+            score: 0,
             parent: 0,
             children: Vec::new(),
         }
     }
     fn new(player: Who, board: u64, size: u8) -> Self {
-        let player = match player {
-            Who::Computer => false,
-            Who::Player => true,
-        };
         Self {
-            board: (board, size),
+            board: BitBoard {
+                bits: board,
+                size: size,
+            },
             player: player,
-            scope: 0,
+            score: 0,
             parent: 0,
             children: Vec::new(),
         }
     }
     fn set(&mut self, x: usize, y: usize) {
         let value = match self.player {
-            true => PlayerSymbols::O,
-            false => PlayerSymbols::X,
+            Who::Player => PlayerSymbols::O,
+            Who::Computer => PlayerSymbols::X,
         };
 
-        let index = (y * self.board.1 as usize + x);
+        let index = (y * self.board.size as usize + x);
         let shift = index * 2;
-        self.board.0 &= !(0b11 << shift);
-        self.board.0 |= (value as u64) << shift;
+        self.board.bits &= !(0b11 << shift);
+        self.board.bits |= (value as u64) << shift;
     }
-    fn get(&self, x: usize, y: usize) -> PlayerSymbols {
-        let index = (y * self.board.1 as usize + x);
+    fn get(&self, x: usize, y: usize) -> Result<PlayerSymbols, Error> {
+        let index = (y * self.board.size as usize + x);
         let shift = index * 2;
-        let bits = (self.board.0 >> shift) & 0b11;
+        let bits = (self.board.bits >> shift) & 0b11;
         match bits {
-            0 => PlayerSymbols::O,
-            1 => PlayerSymbols::X,
-            2 => PlayerSymbols::E,
-            _ => unreachable!(),
+            0 => Ok(PlayerSymbols::O),
+            1 => Ok(PlayerSymbols::X),
+            2 => Ok(PlayerSymbols::E),
+            _ => Err(Error::BitNoRecognized),
         }
     }
 
     fn extract_bitboards(&self) -> (u64, u64) {
-        let size = self.board.1 as usize;
+        let size = self.board.size as usize;
         let mut x_bits = 0u64;
         let mut o_bits = 0u64;
 
         for i in 0..(size * size) {
             let shift = i * 2;
-            let cell = (self.board.0 >> shift) & 0b11;
+            let cell = (self.board.bits >> shift) & 0b11;
 
             match cell {
                 0 => o_bits |= 1u64 << i, // O
@@ -396,7 +427,6 @@ impl Node {
         (x_bits, o_bits)
     }
 
-    //reworked
     fn status(&self, patterns: &[u64]) -> Option<GameStatus> {
         let (x_bits, o_bits) = self.extract_bitboards();
 
@@ -408,9 +438,8 @@ impl Node {
             return Some(GameStatus::Win(Who::Player));
         }
 
-        // Ничья
         let occupied = x_bits | o_bits;
-        let cells = (self.board.1 as usize) * (self.board.1 as usize);
+        let cells = (self.board.size as usize) * (self.board.size as usize);
         let full_mask = (1u64 << cells) - 1;
 
         if occupied == full_mask {
@@ -419,28 +448,25 @@ impl Node {
 
         None
     }
-
-    fn available_moves(&self) -> Vec<(usize, usize)> {
-        let size = self.board.1 as usize;
+    fn available_moves(&self) -> Result<Vec<(usize, usize)>, Error> {
+        let size = self.board.size as usize;
         let mut moves = Vec::new();
         for x in 0..size {
             for y in 0..size {
-                if self.get(x, y) == PlayerSymbols::E {
+                if self.get(x, y)? == PlayerSymbols::E {
                     moves.push((x, y));
                 }
             }
         }
-        moves
+        Ok(moves)
     }
 }
-
 #[derive(Debug)]
 struct GameTree {
     root: Node,
     memo: HashMap<u64, i8>,
     pattern: Vec<u64>,
 }
-
 impl GameTree {
     fn make_win_pattern(&mut self, size: usize) {
         let mut patterns: Vec<u64> = Vec::new();
@@ -479,7 +505,6 @@ impl GameTree {
 
         self.pattern = patterns;
     }
-
     fn new(root: Node) -> Self {
         let pat: Vec<u64> = Vec::new();
         Self {
@@ -489,30 +514,36 @@ impl GameTree {
         }
     }
 
-    fn minimax(&self, node: &Node, maximizing: bool, mut alpha: i8, mut beta: i8) -> (i8, usize) {
+    fn minimax(
+        &self,
+        node: &Node,
+        maximizing: bool,
+        mut alpha: i8,
+        mut beta: i8,
+    ) -> Result<(i8, usize), Error> {
         let mut counter = 1;
-        if let Some(&val) = self.memo.get(&node.board.0) {
-            return (val, counter);
+        if let Some(&val) = self.memo.get(&node.board.bits) {
+            return Ok((val, counter));
         }
         //Выход из рекурсии
         match node.status(&self.pattern) {
             Some(GameStatus::Win(winner)) => {
                 return match winner {
-                    Who::Player => (10, counter),
-                    Who::Computer => (-10, counter),
+                    Who::Player => Ok((10, counter)),
+                    Who::Computer => Ok((-10, counter)),
                 };
             }
-            Some(GameStatus::Draw) => return (0, counter),
+            Some(GameStatus::Draw) => return Ok((0, counter)),
             None => {}
         }
 
         if maximizing {
             let mut max_eval = i8::MIN;
-            for (x, y) in node.available_moves() {
+            for (x, y) in node.available_moves()? {
                 let mut new_node = node.clone();
-                new_node.player = true;
+                new_node.player = Who::Player;
                 new_node.set(x, y);
-                let (eval, counter_a) = self.minimax(&new_node, false, alpha, beta);
+                let (eval, counter_a) = self.minimax(&new_node, false, alpha, beta)?;
                 counter += counter_a;
                 max_eval = max_eval.max(eval);
                 alpha = alpha.max(eval);
@@ -520,14 +551,14 @@ impl GameTree {
                     break;
                 }
             }
-            (max_eval, counter)
+            Ok((max_eval, counter))
         } else {
             let mut min_eval = i8::MAX;
-            for (x, y) in node.available_moves() {
+            for (x, y) in node.available_moves()? {
                 let mut new_node = node.clone();
-                new_node.player = false;
+                new_node.player = Who::Computer;
                 new_node.set(x, y);
-                let (eval, counter_b) = self.minimax(&new_node, true, alpha, beta);
+                let (eval, counter_b) = self.minimax(&new_node, true, alpha, beta)?;
                 counter += counter_b;
                 min_eval = min_eval.min(eval);
                 beta = beta.min(eval);
@@ -535,20 +566,20 @@ impl GameTree {
                     break;
                 }
             }
-            (min_eval, counter)
+            Ok((min_eval, counter))
         }
     }
 
-    fn make_best_move(&mut self) -> Option<(usize, usize)> {
+    fn make_best_move(&mut self) -> Result<Option<(usize, usize)>, Error> {
         let mut best_score = i8::MAX;
         let mut move_coords = None;
         let mut total_counter = 0;
 
-        for (x, y) in self.root.available_moves() {
+        for (x, y) in self.root.available_moves()? {
             let mut new_node = self.root.clone();
-            new_node.player = false;
+            new_node.player = Who::Computer;
             new_node.set(x, y);
-            let (score, counter_now) = self.minimax(&new_node, true, i8::MIN, i8::MAX);
+            let (score, counter_now) = self.minimax(&new_node, true, i8::MIN, i8::MAX)?;
             total_counter += counter_now;
             if score < best_score {
                 best_score = score;
@@ -556,7 +587,7 @@ impl GameTree {
             }
         }
         println!("{}", total_counter);
-        move_coords
+        Ok(move_coords)
     }
 }
 
@@ -567,17 +598,18 @@ struct Ai {
 impl Player for Ai {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error> {
         let mut tree = GameTree::new(Node::new_elementary(Who::Computer, board.clone()));
+        tree.make_win_pattern(board.size);
 
-        if let Some((x, y)) = tree.make_best_move() {
+        if let Some((x, y)) = tree.make_best_move()? {
             Ok(board.turn(Who::Computer, x, y)?)
         } else {
-            panic!()
+            Err(Error::ThereIsNoOptimalMove)
         }
     }
 }
 
 struct Game {
-    painter: Painter,
+    ui: UI,
     board: PlayingBoard,
 }
 impl Game {
@@ -585,34 +617,38 @@ impl Game {
         let board = PlayingBoard::new(_size);
 
         Self {
-            painter: Painter::new(&board),
+            ui: UI::new(&board),
             board: board,
         }
     }
 
-    fn run(&mut self) {
-        let player = User::new(Some(&self.painter));
+    fn run(&mut self) -> Result<(), Error> {
+        let player = User::new(Some(&self.ui));
         let player2 = Ai {};
 
-        self.painter
+        self.ui
+            .painter
             .draw_board(&DrawGameSymbols::from_board(&self.board.board));
-        while self.board.check_win().is_none() {
-            player.call(&mut self.board).unwrap();
-            self.painter
+        while self.board.check_win()?.is_none() {
+            player.call(&mut self.board)?;
+            self.ui
+                .painter
                 .draw_board(&DrawGameSymbols::from_board(&self.board.board));
-            if self.board.check_win().is_some() {
+            if self.board.check_win()?.is_some() {
                 break;
             }
-            player2.call(&mut self.board).unwrap();
-            self.painter
+            player2.call(&mut self.board)?;
+            self.ui
+                .painter
                 .draw_board(&DrawGameSymbols::from_board(&self.board.board));
         }
 
         println!("{:?}", self.board.check_win());
+        Ok(())
     }
 }
 
 fn main() {
-    let mut game = Game::new(5);
+    let mut game = Game::new(3);
     game.run();
 }
