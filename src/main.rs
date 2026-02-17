@@ -169,11 +169,32 @@ impl Painter {
         println!("------------------------\n");
         data
     }
+
+    fn draw_win(&self, result: GameStatus) {
+        println!("\n------------------------");
+        match result {
+            GameStatus::Win(val) => {
+                println!("Победа, игрока - {:?}! ", val)
+            }
+            GameStatus::Draw => {
+                println!("\tНичья!");
+            }
+        }
+        println!("\n------------------------");
+    }
 }
 #[derive(Debug, Clone, Copy)]
 enum Who {
     Player,
     Computer,
+}
+impl Who {
+    fn other(self) -> Self {
+        match self {
+            Who::Player => Who::Computer,
+            Who::Computer => Who::Player,
+        }
+    }
 }
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -227,14 +248,14 @@ impl PlayingBoard {
 
     fn turn(&mut self, caller: Who, x: usize, y: usize) -> Result<(), Error> {
         if self.check_the_range(x, y) == false {
-            todo!()
+            return Err(Error::OutOfRange);
         }
 
         let player: PlayerSymbols = match caller {
             Who::Computer => PlayerSymbols::X,
             Who::Player => PlayerSymbols::O,
         };
-        if self.is_empty(x, y) {
+        if self.is_empty(x, y)? {
             if let Some(y) = self.board.get_mut(y) {
                 if let Some(x) = y.get_mut(x) {
                     *x = player;
@@ -289,27 +310,23 @@ impl PlayingBoard {
             .iter()
             .any(|row| row.iter().any(|&cell| cell == PlayerSymbols::E))
     }
-    fn is_empty(&self, x: usize, y: usize) -> bool {
+    fn is_empty(&self, x: usize, y: usize) -> Result<bool, Error> {
         if self.check_the_range(x, y) == false {
-            todo!()
+            return Err(Error::OutOfRange);
         }
-        if self.board[y][x] == PlayerSymbols::E {
-            true
-        } else {
-            false
-        }
+        Ok(self.board[y][x] == PlayerSymbols::E)
     }
 }
 trait Player {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error>;
 }
 struct User<'a> {
-    UserUI: Option<&'a UI>,
+    user_ui: Option<&'a UI>,
 }
 impl<'a> Player for User<'a> {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error> {
         loop {
-            let (x, y) = match self.UserUI.as_ref() {
+            let (x, y) = match self.user_ui.as_ref() {
                 Some(ui) => match ui.draw_ui() {
                     Ok(coords) => coords,
                     Err(err) => {
@@ -333,93 +350,67 @@ impl<'a> Player for User<'a> {
 }
 impl<'a> User<'a> {
     fn new(ui: Option<&'a UI>) -> Self {
-        Self { UserUI: ui }
+        Self { user_ui: ui }
     }
 }
-
 #[derive(Debug, Clone)]
 struct BitBoard {
     bits: u64,
     size: u8,
 }
-
-#[derive(Debug, Clone)]
-struct Node {
-    board: BitBoard, //as u32
-    player: Who,     //as bool
-    score: i8,       //-10 -min, 0 - draw, 10 - max
-    parent: usize,
-    children: Vec<Node>,
+#[derive(Debug)]
+struct GameTree {
+    board: BitBoard,
+    memo: HashMap<u64, i8>,
+    pattern: Vec<u64>,
 }
-impl Node {
-    fn new_elementary(player: Who, board: PlayingBoard) -> Self {
-        let mut tmp_board: u64 = 0;
-
-        for i in 0..board.board.len() {
-            for j in 0..board.board.len() {
-                let bit_tmp = (board.board[i][j] as u64) & 0b11;
-                tmp_board |= bit_tmp << ((i * board.board.len() + j) * 2);
+impl BitBoard {
+    fn from_playing_board(board: &PlayingBoard) -> Self {
+        let mut bits = 0u64;
+        let size = board.size;
+        for y in 0..size {
+            for x in 0..size {
+                let idx = y * size + x;
+                let shift = idx * 2;
+                let v = board.board[y][x] as u64;
+                bits |= v << shift;
             }
         }
-
         Self {
-            board: BitBoard {
-                bits: tmp_board,
-                size: board.size as u8,
-            },
-            player: player,
-            score: 0,
-            parent: 0,
-            children: Vec::new(),
-        }
-    }
-    fn new(player: Who, board: u64, size: u8) -> Self {
-        Self {
-            board: BitBoard {
-                bits: board,
-                size: size,
-            },
-            player: player,
-            score: 0,
-            parent: 0,
-            children: Vec::new(),
-        }
-    }
-    fn set(&mut self, x: usize, y: usize) {
-        let value = match self.player {
-            Who::Player => PlayerSymbols::O,
-            Who::Computer => PlayerSymbols::X,
-        };
-
-        let index = (y * self.board.size as usize + x);
-        let shift = index * 2;
-        self.board.bits &= !(0b11 << shift);
-        self.board.bits |= (value as u64) << shift;
-    }
-    fn get(&self, x: usize, y: usize) -> Result<PlayerSymbols, Error> {
-        let index = (y * self.board.size as usize + x);
-        let shift = index * 2;
-        let bits = (self.board.bits >> shift) & 0b11;
-        match bits {
-            0 => Ok(PlayerSymbols::O),
-            1 => Ok(PlayerSymbols::X),
-            2 => Ok(PlayerSymbols::E),
-            _ => Err(Error::BitNoRecognized),
+            bits,
+            size: size as u8,
         }
     }
 
-    fn extract_bitboards(&self) -> (u64, u64) {
-        let size = self.board.size as usize;
+    fn make_move(&mut self, idx: usize, player: Who) -> u64 {
+        let shift = idx * 2;
+        let old = (self.bits >> shift) & 0b11;
+
+        self.bits &= !(0b11 << shift);
+        self.bits |= match player {
+            Who::Player => 0u64,   // O
+            Who::Computer => 1u64, // X
+        } << shift;
+
+        old
+    }
+
+    fn unmake_move(&mut self, idx: usize, old: u64) {
+        let shift = idx * 2;
+        self.bits &= !(0b11 << shift);
+        self.bits |= old << shift;
+    }
+
+    fn extract_masks(&self) -> (u64, u64) {
+        let cells = (self.size as usize) * (self.size as usize);
         let mut x_bits = 0u64;
         let mut o_bits = 0u64;
 
-        for i in 0..(size * size) {
+        for i in 0..cells {
             let shift = i * 2;
-            let cell = (self.board.bits >> shift) & 0b11;
-
-            match cell {
-                0 => o_bits |= 1u64 << i, // O
-                1 => x_bits |= 1u64 << i, // X
+            match (self.bits >> shift) & 0b11 {
+                0 => o_bits |= 1 << i,
+                1 => x_bits |= 1 << i,
                 _ => {}
             }
         }
@@ -427,46 +418,21 @@ impl Node {
         (x_bits, o_bits)
     }
 
-    fn status(&self, patterns: &[u64]) -> Option<GameStatus> {
-        let (x_bits, o_bits) = self.extract_bitboards();
+    fn empty_mask(&self) -> u64 {
+        let cells = (self.size as usize) * (self.size as usize);
+        let mut mask = 0u64;
 
-        if patterns.iter().any(|&p| x_bits & p == p) {
-            return Some(GameStatus::Win(Who::Computer));
-        }
-
-        if patterns.iter().any(|&p| o_bits & p == p) {
-            return Some(GameStatus::Win(Who::Player));
-        }
-
-        let occupied = x_bits | o_bits;
-        let cells = (self.board.size as usize) * (self.board.size as usize);
-        let full_mask = (1u64 << cells) - 1;
-
-        if occupied == full_mask {
-            return Some(GameStatus::Draw);
-        }
-
-        None
-    }
-    fn available_moves(&self) -> Result<Vec<(usize, usize)>, Error> {
-        let size = self.board.size as usize;
-        let mut moves = Vec::new();
-        for x in 0..size {
-            for y in 0..size {
-                if self.get(x, y)? == PlayerSymbols::E {
-                    moves.push((x, y));
-                }
+        for i in 0..cells {
+            let shift = i * 2;
+            if ((self.bits >> shift) & 0b11) == 2 {
+                mask |= 1 << i;
             }
         }
-        Ok(moves)
+
+        mask
     }
 }
-#[derive(Debug)]
-struct GameTree {
-    root: Node,
-    memo: HashMap<u64, i8>,
-    pattern: Vec<u64>,
-}
+
 impl GameTree {
     fn make_win_pattern(&mut self, size: usize) {
         let mut patterns: Vec<u64> = Vec::new();
@@ -505,89 +471,101 @@ impl GameTree {
 
         self.pattern = patterns;
     }
-    fn new(root: Node) -> Self {
-        let pat: Vec<u64> = Vec::new();
-        Self {
-            root,
-            memo: HashMap::new(),
-            pattern: pat,
+    fn status(&self) -> Option<GameStatus> {
+        let (x_bits, o_bits) = self.board.extract_masks();
+
+        if self.pattern.iter().any(|&p| x_bits & p == p) {
+            return Some(GameStatus::Win(Who::Computer));
         }
+
+        if self.pattern.iter().any(|&p| o_bits & p == p) {
+            return Some(GameStatus::Win(Who::Player));
+        }
+
+        let cells = (self.board.size as usize) * (self.board.size as usize);
+        if (x_bits | o_bits).count_ones() as usize == cells {
+            return Some(GameStatus::Draw);
+        }
+
+        None
     }
 
-    fn minimax(
-        &self,
-        node: &Node,
-        maximizing: bool,
-        mut alpha: i8,
-        mut beta: i8,
-    ) -> Result<(i8, usize), Error> {
-        let mut counter = 1;
-        if let Some(&val) = self.memo.get(&node.board.bits) {
-            return Ok((val, counter));
-        }
-        //Выход из рекурсии
-        match node.status(&self.pattern) {
-            Some(GameStatus::Win(winner)) => {
-                return match winner {
-                    Who::Player => Ok((10, counter)),
-                    Who::Computer => Ok((-10, counter)),
-                };
-            }
-            Some(GameStatus::Draw) => return Ok((0, counter)),
-            None => {}
+    fn minimax(&mut self, player: Who, mut alpha: i8, mut beta: i8) -> i8 {
+        if let Some(&v) = self.memo.get(&self.board.bits) {
+            return v;
         }
 
-        if maximizing {
-            let mut max_eval = i8::MIN;
-            for (x, y) in node.available_moves()? {
-                let mut new_node = node.clone();
-                new_node.player = Who::Player;
-                new_node.set(x, y);
-                let (eval, counter_a) = self.minimax(&new_node, false, alpha, beta)?;
-                counter += counter_a;
-                max_eval = max_eval.max(eval);
-                alpha = alpha.max(eval);
-                if beta <= alpha {
-                    break;
-                }
-            }
-            Ok((max_eval, counter))
-        } else {
-            let mut min_eval = i8::MAX;
-            for (x, y) in node.available_moves()? {
-                let mut new_node = node.clone();
-                new_node.player = Who::Computer;
-                new_node.set(x, y);
-                let (eval, counter_b) = self.minimax(&new_node, true, alpha, beta)?;
-                counter += counter_b;
-                min_eval = min_eval.min(eval);
-                beta = beta.min(eval);
-                if beta <= alpha {
-                    break;
-                }
-            }
-            Ok((min_eval, counter))
+        if let Some(state) = self.status() {
+            let score = match state {
+                GameStatus::Win(Who::Computer) => 10,
+                GameStatus::Win(Who::Player) => -10,
+                GameStatus::Draw => 0,
+            };
+            self.memo.insert(self.board.bits, score);
+            return score;
         }
+
+        let mut best = match player {
+            Who::Computer => i8::MIN,
+            Who::Player => i8::MAX,
+        };
+
+        let mut mask = self.board.empty_mask();
+
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+
+            let old = self.board.make_move(idx, player);
+            let score = self.minimax(player.other(), alpha, beta);
+            self.board.unmake_move(idx, old);
+
+            match player {
+                Who::Computer => {
+                    best = best.max(score);
+                    alpha = alpha.max(score);
+                }
+                Who::Player => {
+                    best = best.min(score);
+                    beta = beta.min(score);
+                }
+            }
+
+            if beta <= alpha {
+                break;
+            }
+        }
+
+        self.memo.insert(self.board.bits, best);
+        best
     }
 
-    fn make_best_move(&mut self) -> Result<Option<(usize, usize)>, Error> {
-        let mut best_score = i8::MAX;
-        let mut move_coords = None;
-        let mut total_counter = 0;
+    fn best_move(&mut self) -> Option<(usize, usize)> {
+        let mut best_score = i8::MIN;
+        let mut best_move = None;
 
-        for (x, y) in self.root.available_moves()? {
-            let mut new_node = self.root.clone();
-            new_node.player = Who::Computer;
-            new_node.set(x, y);
-            let (score, counter_now) = self.minimax(&new_node, true, i8::MIN, i8::MAX)?;
-            total_counter += counter_now;
-            if score < best_score {
+        let size = self.board.size as usize;
+        let mut mask = self.board.empty_mask();
+
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+
+            let old = self.board.make_move(idx, Who::Computer);
+            let score = self.minimax(Who::Player, i8::MIN, i8::MAX);
+            self.board.unmake_move(idx, old);
+
+            if score > best_score {
                 best_score = score;
-                move_coords = Some((x, y));
+
+                let x = idx % size;
+                let y = idx / size;
+
+                best_move = Some((x, y));
             }
         }
-        println!("{}", total_counter);
-        Ok(move_coords)
+
+        best_move
     }
 }
 
@@ -597,11 +575,19 @@ struct Ai {
 
 impl Player for Ai {
     fn call(&self, board: &mut PlayingBoard) -> Result<(), Error> {
-        let mut tree = GameTree::new(Node::new_elementary(Who::Computer, board.clone()));
+        let bitboard = BitBoard::from_playing_board(board);
+
+        let mut tree = GameTree {
+            board: bitboard,
+            memo: HashMap::new(),
+            pattern: Vec::new(),
+        };
+
         tree.make_win_pattern(board.size);
 
-        if let Some((x, y)) = tree.make_best_move()? {
-            Ok(board.turn(Who::Computer, x, y)?)
+        if let Some((x, y)) = tree.best_move() {
+            board.turn(Who::Computer, x, y)?;
+            Ok(())
         } else {
             Err(Error::ThereIsNoOptimalMove)
         }
@@ -643,12 +629,19 @@ impl Game {
                 .draw_board(&DrawGameSymbols::from_board(&self.board.board));
         }
 
-        println!("{:?}", self.board.check_win());
+        match self.board.check_win()? {
+            Some(val) => self.ui.painter.draw_win(val),
+            None => (),
+        }
+
         Ok(())
     }
 }
 
 fn main() {
-    let mut game = Game::new(3);
-    game.run();
+    let mut game = Game::new(4);
+    match game.run() {
+        Ok(()) => (),
+        Err(err) => println!("Игра аварино завершена - {:?}", err),
+    }
 }
